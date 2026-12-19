@@ -1,7 +1,10 @@
 package router
 
 import (
+	"exchangeapp/config"
 	"exchangeapp/controllers"
+	"exchangeapp/health"
+	"exchangeapp/metrics"
 	"exchangeapp/middlewares"
 	"time"
 
@@ -10,15 +13,33 @@ import (
 )
 
 func SetupRouter() *gin.Engine {
+	return SetupRouterWithHealth(nil)
+}
+
+func SetupRouterWithHealth(hs *health.State) *gin.Engine {
 	r := gin.Default()
+
+	allowOrigins := []string{"http://localhost:5173"}
+	if config.AppConfig != nil && len(config.AppConfig.App.CORSOrigins) > 0 {
+		allowOrigins = config.AppConfig.App.CORSOrigins
+	}
+
 	r.Use(cors.New(cors.Config{
-		AllowOrigins:     []string{"http://localhost:5173"},
+		AllowOrigins:     allowOrigins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
 		ExposeHeaders:    []string{"Content-Length"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
 	}))
+
+	r.Use(metrics.GinMiddleware())
+
+	// 探针路由（同时暴露在内部 admin_port :9091，方便 K8s 按需选择端口探测）
+	if hs != nil {
+		r.GET("/healthz", gin.WrapF(hs.HealthzHandler))
+		r.GET("/readyz", gin.WrapF(hs.ReadyzHandler))
+	}
 
 	// 全局限流：100 req/s, burst 200
 	// 可选：r.Use(middlewares.TokenBucketRateLimiter(10, 20))

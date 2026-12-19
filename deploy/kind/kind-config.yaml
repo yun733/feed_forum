@@ -1,0 +1,23 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: feed-forum
+nodes:
+  # 1 个控制面节点：通过 extraPortMappings 把 K8s NodePort 直接映射到宿主机，
+  # 这样在 Windows 本机浏览器 / curl 可直接访问 API、RabbitMQ 控制台、Grafana
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30090 # feed-api HTTP (http://localhost:30090)
+        hostPort: 30090
+        protocol: TCP
+      - containerPort: 31672 # RabbitMQ Management UI (http://localhost:31672)
+        hostPort: 31672
+        protocol: TCP
+      - containerPort: 30300 # 预留给 Phase 3 Grafana (http://localhost:30300)
+        hostPort: 30300
+        protocol: TCP
+      - containerPort: 30900 # 预留给 Phase 3 Prometheus (http://localhost:30900)
+        hostPort: 30900
+        protocol: TCP
+  # 2 个工作节点：用于真实演练跨节点调度、反亲和性、Service 跨节点转发与滚动更新
+  - role: worker
+  - role: worker

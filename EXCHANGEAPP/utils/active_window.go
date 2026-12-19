@@ -28,6 +28,8 @@ type ActiveWindow struct {
 	flushInterval time.Duration
 	activeTTL     time.Duration
 	stopCh        chan struct{}
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
 }
 
 // NewActiveWindow 创建本地活跃窗口
@@ -44,6 +46,7 @@ func NewActiveWindow(client *redis.Client, flushInterval time.Duration) *ActiveW
 		activeTTL:     7 * 24 * time.Hour,
 		stopCh:        make(chan struct{}),
 	}
+	aw.wg.Add(1)
 	go aw.flushLoop()
 	return aw
 }
@@ -191,6 +194,7 @@ func (aw *ActiveWindow) FilterInactive(userIDs []uint) []uint {
 }
 
 func (aw *ActiveWindow) flushLoop() {
+	defer aw.wg.Done()
 	ticker := time.NewTicker(aw.flushInterval)
 	defer ticker.Stop()
 	for {
@@ -239,7 +243,10 @@ func (aw *ActiveWindow) flush() {
 }
 
 func (aw *ActiveWindow) Stop() {
-	close(aw.stopCh)
+	aw.stopOnce.Do(func() {
+		close(aw.stopCh)
+	})
+	aw.wg.Wait()
 }
 
 func (aw *ActiveWindow) Stats() map[string]any {

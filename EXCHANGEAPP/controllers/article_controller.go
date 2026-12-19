@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/json"
+	"exchangeapp/config"
 	"exchangeapp/global"
 	"exchangeapp/models"
 	"exchangeapp/mq"
@@ -67,11 +68,12 @@ func CreateArticle(ctx *gin.Context) {
 }
 
 // pushArticleToFeed 文章发布后的推送入口
-// 优化：使用 PublishWithOutbox 确保消息不丢失
+// 优化：使用 PublishWithOutbox 确保消息不丢失；分片模式下按 authorID % shardCount 路由到固定分片
 // 实际 Fanout 逻辑在 ConsumeFeedPush 中由 BigVFanoutService 处理
 func pushArticleToFeed(article models.Article) {
 	body, _ := json.Marshal(article)
-	mq.PublishWithOutbox(mq.RoutingKeyFeedPush, body)
+	routingKey := mq.FeedPushRoutingKey(config.AppConfig, article.AuthorID)
+	mq.PublishWithOutbox(routingKey, body)
 }
 
 // ==================== GetArticles: 互斥锁防击穿 ====================

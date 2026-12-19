@@ -4,11 +4,13 @@ import (
 	"context"
 	"exchangeapp/config"
 	"exchangeapp/global"
+	"exchangeapp/metrics"
 	"exchangeapp/models"
 	"exchangeapp/utils"
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -50,11 +52,16 @@ type FanoutOutcome struct {
 	Err             error
 }
 
-// NewBigVFanoutService 创建推送服务
+// NewBigVFanoutService 创建推送服务（供 feed-worker / all 角色使用）
 func NewBigVFanoutService(cfg config.Config, activeWin *utils.ActiveWindow, outbox *AuthorOutboxService) *BigVFanoutService {
 	timeout := time.Duration(cfg.Feed.FanoutTimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = time.Second
+	}
+
+	retryShardID := -1
+	if cfg.IsFeedSharded() {
+		retryShardID = cfg.Feed.ShardID
 	}
 
 	svc := &BigVFanoutService{
@@ -63,7 +70,7 @@ func NewBigVFanoutService(cfg config.Config, activeWin *utils.ActiveWindow, outb
 		breakers:   NewAuthorCircuitRegistry(timeout, 10000),
 		activeWin:  activeWin,
 		outbox:     outbox,
-		retryQueue: NewFanoutRetryQueue(cfg.Feed.FanoutMaxRetries),
+		retryQueue: NewShardedFanoutRetryQueue(cfg.Feed.FanoutMaxRetries, retryShardID),
 	}
 
 	// B 类作者的异步执行池。按 authorID 分区，保证同作者保序（§5.2）
@@ -92,15 +99,30 @@ func NewBigVFanoutService(cfg config.Config, activeWin *utils.ActiveWindow, outb
 	return svc
 }
 
+// NewBigVFanoutReader 创建仅用于读路径（MaterializeInbox / GetColdArticles）的轻量实例。
+// 在云原生 API Pod 里调用它，不启动任何 FanoutWorkerPool 或 RetryWorker 后台协程。
+func NewBigVFanoutReader(cfg config.Config) *BigVFanoutService {
+	return &BigVFanoutService{
+		cfg:    cfg,
+		router: NewFeedRouter(cfg),
+	}
+}
+
 // Start 启动后台组件（异步池已经在构造时启动）
 func (s *BigVFanoutService) Start() {
-	s.retry.Start()
+	if s.retry != nil {
+		s.retry.Start()
+	}
 }
 
 // Stop 优雅关闭
 func (s *BigVFanoutService) Stop() {
-	s.retry.Stop()
-	s.pool.Stop()
+	if s.retry != nil {
+		s.retry.Stop()
+	}
+	if s.pool != nil {
+		s.pool.Stop()
+	}
 }
 
 // PlanArticle 只做路由决策，不执行。供统计/接口/测试使用。
@@ -113,6 +135,7 @@ func (s *BigVFanoutService) PlanArticle(article models.Article) RouteDecision {
 // 注意：路由信号只有 followerCount。同一篇文章、同一个粉丝量，路由结果恒定。
 func (s *BigVFanoutService) FanoutArticle(article models.Article) FanoutOutcome {
 	decision := s.PlanArticle(article)
+	metrics.RecordFanoutRoute(strings.ToLower(decision.Strategy.String()))
 	outcome := s.dispatch(article, decision)
 
 	// 同步路径（A 类）失败时在这里统一入队。
@@ -159,6 +182,7 @@ func (s *BigVFanoutService) dispatch(article models.Article, decision RouteDecis
 			return FanoutOutcome{Decision: decision, Deferred: true}
 		}
 		// 队列拥塞：交给重试队列，不丢文章（Err 让调用方入队）
+		metrics.RecordFanoutError(strings.ToLower(decision.Strategy.String()), "pool_congested")
 		return FanoutOutcome{
 			Decision: decision,
 			Err:      fmt.Errorf("worker pool congested, article %d deferred", article.ID),
@@ -188,10 +212,13 @@ func (s *BigVFanoutService) writeOutboxOnly(article models.Article, decision Rou
 		return s.executePush(article, decision)
 	}
 
+	start := time.Now()
 	if err := s.outbox.Append(article); err != nil {
 		// 只返回错误，入队交给调用方（避免和 retry worker 的记账打架）
+		metrics.RecordFanoutError(strings.ToLower(decision.Strategy.String()), "outbox_err")
 		return FanoutOutcome{Decision: decision, Err: fmt.Errorf("outbox append: %w", err)}
 	}
+	metrics.RecordFanoutDuration(strings.ToLower(decision.Strategy.String()), time.Since(start))
 
 	// 先有 outbox 再有登记，保证不会有「文章在两边都没有」的窗口
 	if err := s.outbox.RegisterTierC(article.AuthorID); err != nil {
@@ -212,9 +239,11 @@ func (s *BigVFanoutService) executePush(article models.Article, decision RouteDe
 		}
 	}
 
+	strategyLabel := strings.ToLower(decision.Strategy.String())
 	breaker := s.breakers.Get(article.AuthorID)
 	// 熔断器按作者隔离：大V打爆自己的熔断器只影响自己，不再拖垮所有小作者（P2）
 	if !breaker.Allow() {
+		metrics.RecordFanoutError(strategyLabel, "circuit_open")
 		log.Printf("[BigVFanout] circuit OPEN for author %d, article %d queued for retry",
 			article.AuthorID, article.ID)
 		return FanoutOutcome{Decision: decision, Err: fmt.Errorf("author %d circuit open", article.AuthorID)}
@@ -223,11 +252,16 @@ func (s *BigVFanoutService) executePush(article models.Article, decision RouteDe
 	start := time.Now()
 	pushed, skipped, err := s.pushToTimelines(article)
 	elapsed := time.Since(start)
+	metrics.RecordFanoutDuration(strategyLabel, elapsed)
+	metrics.RecordFanoutFollowers(pushed, skipped)
 
 	if err != nil {
 		// 让路不算失败：熔断器统计的是「Redis/DB 出问题了」，
 		// 而让路是正常的分片推进，记进去会让大V把自己的熔断器打开。
-		if !IsFanoutYield(err) {
+		if IsFanoutYield(err) {
+			metrics.RecordFanoutYield()
+		} else {
+			metrics.RecordFanoutError(strategyLabel, "push_err")
 			breaker.RecordFailure(err.Error())
 		}
 		log.Printf("[BigVFanout] %s stopped after %v (pushed=%d): %v",
@@ -499,13 +533,15 @@ func (s *BigVFanoutService) GetCircuitBreaker(authorID uint) *FanoutCircuitBreak
 	return s.breakers.Get(authorID)
 }
 
-// Stats 观测用：熔断状态、重试队列深度、异步池积压
+// Stats 观测用：熔断状态、重试队列深度、异步池积压（兼容只读模式，字段按需判空）
 func (s *BigVFanoutService) Stats() map[string]any {
-	open := s.breakers.Snapshot()
-	out := map[string]any{
-		"breaker_registry_size": s.breakers.Size(),
-		"breakers_not_closed":   open,
-		"retry_queue_depth":     s.retryQueue.Depth(),
+	out := map[string]any{}
+	if s.breakers != nil {
+		out["breaker_registry_size"] = s.breakers.Size()
+		out["breakers_not_closed"] = s.breakers.Snapshot()
+	}
+	if s.retryQueue != nil {
+		out["retry_queue_depth"] = s.retryQueue.Depth()
 	}
 	if s.pool != nil {
 		out["fanout_pool_pending"] = s.pool.Pending()

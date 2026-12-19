@@ -1,15 +1,21 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"exchangeapp/global"
 	"exchangeapp/models"
 	"exchangeapp/mq"
+	"fmt"
+	"log"
 	"net/http"
+	"os"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 // LikeArticle 点赞/取消点赞文章，使用 Redis + Lua 原子操作
@@ -126,12 +132,77 @@ func LikeComment(ctx *gin.Context) {
 	})
 }
 
-// SyncLikesConsumer RabbitMQ消费者：同步点赞数据到MySQL
+// SyncLikesConsumer RabbitMQ消费者：同步点赞数据到MySQL（兼容旧入口）
 func SyncLikesConsumer() {
-	ch, _ := global.RabbitMQConn.Channel()
-	q, _ := ch.QueueDeclare(mq.LikeSyncQueue, true, false, false, false, mq.DLXTable(mq.LikeSyncQueue))
-	ch.QueueBind(q.Name, mq.RoutingKeyLikeSync, mq.ExchangeName, false, nil)
-	msgs, _ := ch.Consume(q.Name, "", false, false, false, false, nil)
+	SyncLikesConsumerWithContext(context.Background(), nil)
+}
+
+// SyncLikesConsumerWithContext 可优雅关闭的点赞落库消费者
+func SyncLikesConsumerWithContext(ctx context.Context, wg *sync.WaitGroup) {
+	if wg != nil {
+		defer wg.Done()
+	}
+
+	for {
+		conn, err := mq.WaitForConnection(ctx)
+		if err != nil {
+			log.Println("[LikeSyncConsumer] Stopped cleanly")
+			return
+		}
+
+		if err := syncLikesOnce(ctx, conn); err != nil {
+			log.Printf("[LikeSyncConsumer] Session ended with error: %v", err)
+		}
+
+		if ctx.Err() != nil {
+			log.Println("[LikeSyncConsumer] Stopped cleanly")
+			return
+		}
+
+		log.Println("[LikeSyncConsumer] Broker connection lost, waiting for RabbitMQ reconnect...")
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			log.Println("[LikeSyncConsumer] Stopped cleanly")
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func syncLikesOnce(ctx context.Context, conn *amqp.Connection) error {
+	ch, err := conn.Channel()
+	if err != nil {
+		return fmt.Errorf("open channel: %w", err)
+	}
+	defer ch.Close()
+
+	q, err := ch.QueueDeclare(mq.LikeSyncQueue, true, false, false, false, mq.DLXTable(mq.LikeSyncQueue))
+	if err != nil {
+		return fmt.Errorf("declare queue: %w", err)
+	}
+	if err := ch.QueueBind(q.Name, mq.RoutingKeyLikeSync, mq.ExchangeName, false, nil); err != nil {
+		return fmt.Errorf("bind queue: %w", err)
+	}
+	_ = ch.Qos(32, 0, false)
+
+	consumerTag := fmt.Sprintf("like-sync-consumer-%d", os.Getpid())
+	msgs, err := ch.Consume(q.Name, consumerTag, false, false, false, false, nil)
+	if err != nil {
+		return fmt.Errorf("consume: %w", err)
+	}
+	log.Printf("[LikeSyncConsumer] Consuming queue=%s tag=%s", q.Name, consumerTag)
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = ch.Cancel(consumerTag, false)
+		case <-done:
+		}
+	}()
 
 	for msg := range msgs {
 		var data struct {
@@ -139,7 +210,10 @@ func SyncLikesConsumer() {
 			ArticleID string `json:"article_id"`
 			Action    int64  `json:"action"`
 		}
-		json.Unmarshal(msg.Body, &data)
+		if err := json.Unmarshal(msg.Body, &data); err != nil {
+			msg.Ack(false)
+			continue
+		}
 
 		aid, _ := strconv.ParseUint(data.ArticleID, 10, 64)
 
@@ -168,6 +242,7 @@ func SyncLikesConsumer() {
 		msg.Ack(false)
 		fmt.Printf("Like synced: user=%d article=%s action=%d\n", data.UserID, data.ArticleID, data.Action)
 	}
+	return nil
 }
 
 func sendLikeNotification(fromUserID, articleID uint) {

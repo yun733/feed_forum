@@ -11,8 +11,10 @@ import (
 	"gorm.io/gorm"
 )
 
-func InitDB() {
-	var err error
+// ConnectDB 仅建立 MySQL 连接池，不执行 AutoMigrate / DDL。
+// 云原生多副本部署时，API / Worker Pod 启动只调 ConnectDB，
+// Schema 迁移交给独立的 migrate Job / InitContainer，避免多 Pod 并发 DDL 争抢元数据锁。
+func ConnectDB() {
 	dsn := AppConfig.Database.Dsn
 	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
 	if err != nil {
@@ -25,6 +27,16 @@ func InitDB() {
 	sqlDB.SetMaxOpenConns(AppConfig.Database.MaxOpenConns)
 	sqlDB.SetMaxIdleConns(AppConfig.Database.MaxIdleConns)
 	sqlDB.SetConnMaxLifetime(time.Hour)
+
+	global.Db = db
+}
+
+// MigrateDB 执行表结构迁移和索引校验（由 --role=migrate 或单机 --role=all 调用）。
+func MigrateDB() {
+	db := global.Db
+	if db == nil {
+		log.Fatal("MigrateDB called before ConnectDB")
+	}
 
 	if err := db.AutoMigrate(
 		&models.User{},
@@ -70,8 +82,12 @@ func InitDB() {
 	createIndexSilently(db, "idx_users_active", "users", "last_active_at")
 
 	log.Println("[DB] All indexes verified/created")
+}
 
-	global.Db = db
+// InitDB 连接并执行迁移（保留给单机模式和 cmd/seed 兼容使用）。
+func InitDB() {
+	ConnectDB()
+	MigrateDB()
 }
 
 // createIndexSilently 创建索引，兼容旧版 MySQL（不支持 IF NOT EXISTS）

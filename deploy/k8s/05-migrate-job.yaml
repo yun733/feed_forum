@@ -1,0 +1,35 @@
+# Schema 迁移专用 Job：在部署 API / Worker 前单独运行一次，
+# 彻底避免多副本 Pod 同时启动触发 MySQL AutoMigrate / ALTER TABLE DDL 锁冲突。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: feed-db-migrate
+  namespace: feed-forum
+spec:
+  backoffLimit: 5
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: feed-db-migrate
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: exchangeapp:v3
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--role=migrate"
+            - "--config=/etc/exchangeapp/config.yml"
+          envFrom:
+            - secretRef:
+                name: feed-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /etc/exchangeapp/config.yml
+              subPath: config.yml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: feed-config

@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"exchangeapp/config"
 	"exchangeapp/global"
 	"exchangeapp/models"
@@ -39,6 +40,8 @@ const (
 	tierCAuthorSetKey = "feed:authors:c"
 	// outboxHeadCacheKeyPrefix 大V outbox 头部的本地缓存前缀（§4.5 第一道防线）
 	outboxHeadCacheKeyPrefix = "outbox:head:"
+	// outboxInvalidateChannel 跨 Pod 本地缓存失效广播频道（Worker 写完 → 通知全部 API Pod 清 L1）
+	outboxInvalidateChannel = "feed:outbox:invalidate"
 )
 
 // OutboxEntry outbox 里的一条记录：文章 ID + 排序用的 score
@@ -114,8 +117,10 @@ func (s *AuthorOutboxService) Append(article models.Article) error {
 		return fmt.Errorf("append outbox for author %d: %w", article.AuthorID, err)
 	}
 
-	// 头部缓存就地失效：下一个读者会重建它，拿到刚发的这条
-	s.headCache.Delete(fmt.Sprintf("%s%d", outboxHeadCacheKeyPrefix, article.AuthorID))
+	// 头部缓存就地失效 + 跨 Pod 广播失效（API 与 Worker 拆分部署后，Worker 删自己内存不够）
+	cacheKey := fmt.Sprintf("%s%d", outboxHeadCacheKeyPrefix, article.AuthorID)
+	s.headCache.Delete(cacheKey)
+	s.publishInvalidation(cacheKey)
 	return nil
 }
 
@@ -136,6 +141,7 @@ func (s *AuthorOutboxService) RegisterTierC(authorID uint) error {
 		return err
 	}
 	s.headCache.Delete(tierCAuthorSetKey)
+	s.publishInvalidation(tierCAuthorSetKey)
 	return nil
 }
 
@@ -159,7 +165,44 @@ func (s *AuthorOutboxService) UnregisterTierC(authorID uint) error {
 		return err
 	}
 	s.headCache.Delete(tierCAuthorSetKey)
+	s.publishInvalidation(tierCAuthorSetKey)
 	return nil
+}
+
+// publishInvalidation 通过 Redis Pub/Sub 通知所有 API Pod 主动淘汰本地 L1 缓存。
+// 即使 Pub/Sub 短暂不可达，outboxHeadTTL(15s) / setTTL(60s) 仍提供有界最终一致兜底。
+func (s *AuthorOutboxService) publishInvalidation(cacheKey string) {
+	if global.RedisDB == nil {
+		return
+	}
+	_ = global.RedisDB.Publish(fanoutCtx, outboxInvalidateChannel, cacheKey).Err()
+}
+
+// StartInvalidationSubscriber 在 API Pod 启动跨 Pod 缓存失效订阅，随 ctx 取消退出。
+func (s *AuthorOutboxService) StartInvalidationSubscriber(ctx context.Context) {
+	if global.RedisDB == nil {
+		return
+	}
+	go func() {
+		pubsub := global.RedisDB.Subscribe(ctx, outboxInvalidateChannel)
+		defer pubsub.Close()
+
+		ch := pubsub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				if msg.Payload != "" {
+					s.headCache.Delete(msg.Payload)
+				}
+			}
+		}
+	}()
+	log.Printf("[AuthorOutbox] Cross-pod cache invalidation subscriber started on %s", outboxInvalidateChannel)
 }
 
 // tierCAuthorSet 取「当前所有 C 类作者」

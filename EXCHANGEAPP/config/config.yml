@@ -1,7 +1,12 @@
 app:
   name: ZhihuForum
   port: "9090"
+  admin_port: "9091"
   jwtsecret: "your-production-jwt-secret-change-me"
+  cors_origins:
+    - "http://localhost:5173"
+  # 收到 SIGTERM 后 /readyz 立刻返回 503，等待 kube-proxy/EndpointSlice 摘流的时间（秒）
+  shutdown_drain_sec: 5
 
 database:
   dsn: "root:ljf356368@tcp(127.0.0.1:3306)/exchangeapp?charset=utf8mb4&parseTime=True&loc=Local"
@@ -61,3 +66,10 @@ feed:
   # ===== 推送失败重试（替代 feed:degraded 死代码标记）=====
   fanout_max_retries: 3
   fanout_retry_scan_ms: 10000
+
+  # ===== 云原生分片推送（供 FeedWorker Operator / StatefulSet 使用）=====
+  # shard_count <= 1：单队列兼容模式（feed.push.queue）
+  # shard_count > 1 ：分片模式（feed.push.shard.<authorID % shard_count>）
+  shard_count: 1
+  shard_id: -1
+  queue_prefix: "feed.push.shard"

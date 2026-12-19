@@ -7,6 +7,7 @@ import (
 	"exchangeapp/mq"
 	"log"
 	"math"
+	"sync"
 	"time"
 )
 
@@ -16,6 +17,8 @@ import (
 type OutboxService struct {
 	scanInterval time.Duration // 扫描间隔（默认 5s）
 	stopCh       chan struct{}
+	stopOnce     sync.Once
+	wg           sync.WaitGroup
 }
 
 // NewOutboxService 创建 Outbox 服务
@@ -59,17 +62,22 @@ func (s *OutboxService) EnqueueNotification(routingKey string, body []byte) erro
 // Start 启动定时扫描器
 func (s *OutboxService) Start() {
 	log.Printf("[OutboxService] Started with scan interval: %v", s.scanInterval)
+	s.wg.Add(1)
 	go s.scanLoop()
 }
 
-// Stop 停止定时扫描器
+// Stop 优雅停止定时扫描器，等待当前扫描批次完成
 func (s *OutboxService) Stop() {
-	close(s.stopCh)
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+	s.wg.Wait()
 	log.Println("[OutboxService] Stopped")
 }
 
 // scanLoop 定时扫描 pending 消息并重试
 func (s *OutboxService) scanLoop() {
+	defer s.wg.Done()
 	ticker := time.NewTicker(s.scanInterval)
 	defer ticker.Stop()
 
@@ -94,14 +102,25 @@ func (s *OutboxService) processBatch() {
 		Find(&messages)
 
 	for _, msg := range messages {
-		s.retryMessage(msg)
+		select {
+		case <-s.stopCh:
+			return
+		default:
+			s.retryMessage(msg)
+		}
 	}
 }
 
 // retryMessage 重试单条消息
 func (s *OutboxService) retryMessage(msg models.OutboxMessage) {
-	// 标记为 processing 防止重复处理
-	global.Db.Model(&msg).Update("status", "processing")
+	// 乐观锁原子抢占：多 API 副本并发扫描时，只有把 pending -> processing
+	// 改成功的那个 Pod 才会发布消息，避免同一条 Outbox 记录被重复投递。
+	claim := global.Db.Model(&models.OutboxMessage{}).
+		Where("id = ? AND status = ?", msg.ID, "pending").
+		Update("status", "processing")
+	if claim.Error != nil || claim.RowsAffected == 0 {
+		return
+	}
 
 	// 尝试发布到 RabbitMQ
 	err := mq.Publish(msg.RoutingKey, []byte(msg.Body))

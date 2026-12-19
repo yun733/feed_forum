@@ -8,6 +8,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -57,17 +58,42 @@ type RetryItem struct {
 	Member    string // 原样回传，删除时用（articleID:attempt）
 }
 
+// RetryKeyForShard 返回重试 ZSet 的 Redis Key：
+//   - shardID < 0：全局兼容 key（feed:fanout:retry）
+//   - shardID >= 0：分片独占 key（feed:fanout:retry:shard:<id>），
+//     每个 StatefulSet Worker 只扫描自己的分片重试队列，彻底消除多副本重复扫描和抢锁开销。
+func RetryKeyForShard(shardID int) string {
+	if shardID < 0 {
+		return fanoutRetryKey
+	}
+	return fmt.Sprintf("%s:shard:%d", fanoutRetryKey, shardID)
+}
+
 // FanoutRetryQueue 待重试文章队列
 type FanoutRetryQueue struct {
+	key        string
 	maxRetries int
 }
 
-// NewFanoutRetryQueue 创建重试队列
+// NewFanoutRetryQueue 创建重试队列（单机兼容模式，使用全局 key）
 func NewFanoutRetryQueue(maxRetries int) *FanoutRetryQueue {
+	return NewShardedFanoutRetryQueue(maxRetries, -1)
+}
+
+// NewShardedFanoutRetryQueue 创建按分片隔离的重试队列
+func NewShardedFanoutRetryQueue(maxRetries int, shardID int) *FanoutRetryQueue {
 	if maxRetries <= 0 {
 		maxRetries = 3
 	}
-	return &FanoutRetryQueue{maxRetries: maxRetries}
+	return &FanoutRetryQueue{
+		key:        RetryKeyForShard(shardID),
+		maxRetries: maxRetries,
+	}
+}
+
+// Key 返回当前重试队列使用的 Redis Key（便于观测/测试）
+func (q *FanoutRetryQueue) Key() string {
+	return q.key
 }
 
 // Enqueue 把文章加入重试队列（指数退避：2s, 4s, 8s, ... 封顶 5 分钟）
@@ -89,7 +115,7 @@ func (q *FanoutRetryQueue) Enqueue(articleID uint, attempt int, reason string) {
 	member := fmt.Sprintf("%d:%d", articleID, attempt+1)
 	next := time.Now().Add(delay)
 
-	if err := global.RedisDB.ZAdd(fanoutCtx, fanoutRetryKey, &redis.Z{Score: float64(next.Unix()), Member: member}).Err(); err != nil {
+	if err := global.RedisDB.ZAdd(fanoutCtx, q.key, &redis.Z{Score: float64(next.Unix()), Member: member}).Err(); err != nil {
 		log.Printf("[FanoutRetry] failed to enqueue article %d: %v", articleID, err)
 	}
 }
@@ -105,7 +131,7 @@ func (q *FanoutRetryQueue) EnqueueResume(articleID uint, attempt int) {
 	member := fmt.Sprintf("%d:%d", articleID, attempt)
 	next := time.Now().Add(resumeDelay)
 
-	if err := global.RedisDB.ZAdd(fanoutCtx, fanoutRetryKey,
+	if err := global.RedisDB.ZAdd(fanoutCtx, q.key,
 		&redis.Z{Score: float64(next.Unix()), Member: member}).Err(); err != nil {
 		log.Printf("[FanoutRetry] failed to re-enqueue article %d for resume: %v", articleID, err)
 	}
@@ -120,7 +146,7 @@ func (q *FanoutRetryQueue) Due(limit int) []RetryItem {
 	if limit <= 0 {
 		limit = 50
 	}
-	res, err := global.RedisDB.ZRangeByScore(fanoutCtx, fanoutRetryKey, &redis.ZRangeBy{
+	res, err := global.RedisDB.ZRangeByScore(fanoutCtx, q.key, &redis.ZRangeBy{
 		Min:   "-inf",
 		Max:   strconv.FormatInt(time.Now().Unix(), 10),
 		Count: int64(limit),
@@ -147,12 +173,12 @@ func (q *FanoutRetryQueue) Due(limit int) []RetryItem {
 
 // Complete 重试成功，从队列移除
 func (q *FanoutRetryQueue) Complete(item RetryItem) {
-	global.RedisDB.ZRem(fanoutCtx, fanoutRetryKey, item.Member)
+	global.RedisDB.ZRem(fanoutCtx, q.key, item.Member)
 }
 
 // Depth 队列深度（供观测）
 func (q *FanoutRetryQueue) Depth() int64 {
-	n, _ := global.RedisDB.ZCard(fanoutCtx, fanoutRetryKey).Result()
+	n, _ := global.RedisDB.ZCard(fanoutCtx, q.key).Result()
 	return n
 }
 
@@ -163,7 +189,8 @@ type FanoutRetryWorker struct {
 	queue        *FanoutRetryQueue
 	scanInterval time.Duration
 	stopCh       chan struct{}
-	stopped      chan struct{}
+	stopOnce     sync.Once
+	wg           sync.WaitGroup
 	// retry 真正执行重推的回调（由 BigVFanoutService 提供，避免反向依赖）
 	retry func(article models.Article) error
 }
@@ -177,14 +204,15 @@ func NewFanoutRetryWorker(queue *FanoutRetryQueue, scanInterval time.Duration, r
 		queue:        queue,
 		scanInterval: scanInterval,
 		stopCh:       make(chan struct{}),
-		stopped:      make(chan struct{}),
 		retry:        retry,
 	}
 }
 
 // Start 启动定时扫描
 func (w *FanoutRetryWorker) Start() {
+	w.wg.Add(1)
 	go func() {
+		defer w.wg.Done()
 		ticker := time.NewTicker(w.scanInterval)
 		defer ticker.Stop()
 		for {
@@ -196,18 +224,15 @@ func (w *FanoutRetryWorker) Start() {
 			}
 		}
 	}()
-	log.Printf("[FanoutRetry] Worker started, scan interval %v", w.scanInterval)
+	log.Printf("[FanoutRetry] Worker started on key=%s, scan interval %v", w.queue.Key(), w.scanInterval)
 }
 
-// Stop 停止
+// Stop 优雅停止，等待在途重试任务完成
 func (w *FanoutRetryWorker) Stop() {
-	select {
-	case <-w.stopped:
-		return
-	default:
-		close(w.stopped)
+	w.stopOnce.Do(func() {
 		close(w.stopCh)
-	}
+	})
+	w.wg.Wait()
 }
 
 func (w *FanoutRetryWorker) processBatch() {

@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: infra
+  labels:
+    app.kubernetes.io/part-of: feed-forum
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: feed-forum
+  labels:
+    app.kubernetes.io/part-of: feed-forum

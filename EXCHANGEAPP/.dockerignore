@@ -1,0 +1,15 @@
+# 避免把宿主机编译产物、测试缓存和无关文件打进 Docker build context
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+.git
+.gitignore
+.idea
+.vscode
+bench_active
+cmd/seed
+README.md

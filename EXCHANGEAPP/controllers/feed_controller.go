@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"exchangeapp/config"
 	"exchangeapp/global"
+	"exchangeapp/metrics"
 	"exchangeapp/models"
 	"exchangeapp/mq"
 	"exchangeapp/services"
@@ -15,13 +16,16 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 var feedCtx = context.Background()
@@ -35,8 +39,33 @@ var (
 	OutboxSvc    *services.AuthorOutboxService // C 类作者 outbox（全局共享）
 )
 
-// InitFeedServices 初始化 Feed 相关服务（由 main.go 调用）
+// InitFeedServices 初始化完整 Feed 服务（单机 --role=all 兼容模式）
 func InitFeedServices() {
+	initFeedCommon()
+	BigVSvc = services.NewBigVFanoutService(*config.AppConfig, ActiveWin, OutboxSvc)
+	BigVSvc.Start()
+	logFeedInit("all")
+}
+
+// InitFeedReadServices 初始化 API 角色所需的 Feed 读路径服务。
+// 不启动 FanoutWorkerPool 和 RetryWorker，但启动 Redis Pub/Sub 监听 Worker 的本地缓存失效广播。
+func InitFeedReadServices(ctx context.Context) {
+	initFeedCommon()
+	OutboxSvc.StartInvalidationSubscriber(ctx)
+	BigVSvc = services.NewBigVFanoutReader(*config.AppConfig)
+	logFeedInit("api")
+}
+
+// InitFeedWorkerServices 初始化 Feed 推送 Worker 角色所需服务（不暴露 HTTP 读接口）。
+func InitFeedWorkerServices() {
+	ActiveWin = utils.NewActiveWindow(global.RedisDB, 1*time.Second)
+	OutboxSvc = services.NewAuthorOutboxService(*config.AppConfig)
+	BigVSvc = services.NewBigVFanoutService(*config.AppConfig, ActiveWin, OutboxSvc)
+	BigVSvc.Start()
+	logFeedInit("feed-worker")
+}
+
+func initFeedCommon() {
 	// 本地活跃窗口：1s 批量 flush 到 Redis
 	ActiveWin = utils.NewActiveWindow(global.RedisDB, 1*time.Second)
 
@@ -47,15 +76,18 @@ func InitFeedServices() {
 
 	FeedPullSvc = services.NewFeedPullService(ActiveWin)
 	OutboxSvc = services.NewAuthorOutboxService(*config.AppConfig)
-	BigVSvc = services.NewBigVFanoutService(*config.AppConfig, ActiveWin, OutboxSvc)
-	BigVSvc.Start()
 	FeedDedupSvc = utils.NewFeedDedup(global.RedisDB)
+}
 
+func logFeedInit(role string) {
 	budget := config.AppConfig.Feed.InboxMemoryBudgetMB
 	perUser := config.AppConfig.Feed.TimelineBytesPerUser
-	log.Printf("[Feed] Services initialized: ActiveWindow, AuthorOutbox, BigVFanout, FeedPull, FeedDedup")
-	log.Printf("[Feed] Threshold derivation: %dMB / %dB per inbox = %d materializable inboxes",
-		budget, perUser, services.InboxesWithinBudget(budget, perUser))
+	log.Printf("[Feed] Services initialized (role=%s, sharded=%v, shard=%d/%d)",
+		role, config.AppConfig.IsFeedSharded(), config.AppConfig.Feed.ShardID, config.AppConfig.Feed.ShardCount)
+	if perUser > 0 {
+		log.Printf("[Feed] Threshold derivation: %dMB / %dB per inbox = %d materializable inboxes",
+			budget, perUser, services.InboxesWithinBudget(budget, perUser))
+	}
 }
 
 // ==================== 热榜（Wilson Score + 时间衰减）====================
@@ -408,15 +440,23 @@ func collectFeedCandidates(userID uint, size int, cursor *FeedCursor) ([]uint, m
 
 	// ② timeline + ③ outbox 归并
 	candidates := make([]feedCandidate, 0, limit*2)
-	candidates = appendScored(timelineCmd.Val(), candidates)
+	timelineVals := timelineCmd.Val()
+	if len(timelineVals) > 0 {
+		metrics.RecordFeedRead("timeline", 1)
+	}
+	candidates = appendScored(timelineVals, candidates)
 
 	if len(missAuthors) > 0 {
+		metrics.RecordFeedRead("outbox_redis", len(missAuthors))
 		fetched := OutboxSvc.CollectFetch(missAuthors, outboxCmds, cursor == nil)
 		for _, entries := range fetched {
 			for _, e := range entries {
 				candidates = append(candidates, feedCandidate{id: e.ArticleID, score: e.Score})
 			}
 		}
+	}
+	if len(cachedHeads) > 0 {
+		metrics.RecordFeedRead("outbox_l1", len(cachedHeads))
 	}
 	for _, entries := range cachedHeads {
 		for _, e := range entries {
@@ -544,30 +584,86 @@ func containsID(ids []uint, target uint) bool {
 
 // ==================== RabbitMQ Consumer ====================
 
-// StartFeedConsumer 启动 Feed 推送消费者（由 main.go 调用）
+// StartFeedConsumer 启动 Feed 推送消费者（保留给单机兼容调用）
 func StartFeedConsumer() {
 	log.Println("[FeedConsumer] Starting...")
 	go ConsumeFeedPush()
 }
 
-// ConsumeFeedPush RabbitMQ消费方：将新文章按粉丝量路由到推/拉路径
+// StartFeedConsumerWithContext 启动可优雅退出的 Feed 推送消费者（云原生入口）
+func StartFeedConsumerWithContext(ctx context.Context, wg *sync.WaitGroup) {
+	log.Println("[FeedConsumer] Starting (managed lifecycle)...")
+	wg.Add(1)
+	go ConsumeFeedPushWithContext(ctx, wg)
+}
+
+// ConsumeFeedPush 兼容无 ctx 的旧入口
+func ConsumeFeedPush() {
+	ConsumeFeedPushWithContext(context.Background(), nil)
+}
+
+// ConsumeFeedPushWithContext RabbitMQ消费方：将新文章按粉丝量路由到推/拉路径
 // 优化点：
 //  1. Qos 背压：消息不再无上限灌进内存（P7）
 //  2. 路由在写之前按粉丝量决定（A 同步推 / B 异步推 / C 只写 outbox）
 //  3. 失败进重试队列，不再写没人读的 feed:degraded 标记
-func ConsumeFeedPush() {
-	ch, err := global.RabbitMQConn.Channel()
-	if err != nil {
-		log.Printf("[FeedConsumer] Failed to create channel: %v", err)
-		return
+//  4. 分片模式：只消费 feed.push.shard.<ShardID>，跨 Pod 依然保持同作者保序
+//  5. 优雅关闭：ctx 取消时先 ch.Cancel 停止拉新消息，处理完在途消息并 Ack 后退出
+//  6. 断线自愈：Broker 故障/重启导致 msgs 关闭时，等待 mq 自动重连后重建 Channel 与 Qos 继续消费
+func ConsumeFeedPushWithContext(ctx context.Context, wg *sync.WaitGroup) {
+	if wg != nil {
+		defer wg.Done()
 	}
 
-	q, err := ch.QueueDeclare(mq.FeedPushQueue, true, false, false, false, mq.DLXTable(mq.FeedPushQueue))
-	if err != nil {
-		log.Printf("[FeedConsumer] Failed to declare queue: %v", err)
-		return
+	queueName := mq.FeedPushQueue
+	routingKey := mq.RoutingKeyFeedPush
+	if config.AppConfig != nil && config.AppConfig.IsFeedSharded() {
+		queueName = mq.FeedShardQueueName(config.AppConfig.FeedQueuePrefix(), config.AppConfig.Feed.ShardID)
+		routingKey = queueName
 	}
-	ch.QueueBind(q.Name, mq.RoutingKeyFeedPush, mq.ExchangeName, false, nil)
+
+	for {
+		conn, err := mq.WaitForConnection(ctx)
+		if err != nil {
+			log.Printf("[FeedConsumer] Stopped cleanly (queue=%s)", queueName)
+			return
+		}
+
+		if err := consumeFeedPushOnce(ctx, conn, queueName, routingKey); err != nil {
+			log.Printf("[FeedConsumer] Session ended with error (queue=%s): %v", queueName, err)
+		}
+
+		if ctx.Err() != nil {
+			log.Printf("[FeedConsumer] Stopped cleanly (queue=%s)", queueName)
+			return
+		}
+
+		log.Printf("[FeedConsumer] Broker connection lost (queue=%s), waiting for RabbitMQ reconnect...", queueName)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			log.Printf("[FeedConsumer] Stopped cleanly (queue=%s)", queueName)
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func consumeFeedPushOnce(ctx context.Context, conn *amqp.Connection, queueName, routingKey string) error {
+	ch, err := conn.Channel()
+	if err != nil {
+		return fmt.Errorf("create channel: %w", err)
+	}
+	defer ch.Close()
+
+	q, err := ch.QueueDeclare(queueName, true, false, false, false, mq.DLXTable(queueName))
+	if err != nil {
+		return fmt.Errorf("declare queue %s: %w", queueName, err)
+	}
+	if err := ch.QueueBind(q.Name, routingKey, mq.ExchangeName, false, nil); err != nil {
+		return fmt.Errorf("bind queue %s to %s: %w", q.Name, routingKey, err)
+	}
 
 	// 背压：改造前 prefetch 无上限，Broker 会把消息一直往消费者内存里灌。
 	// 一条 fanout 要跑几秒到几十秒，这段时间能积压上万条消息。
@@ -580,12 +676,24 @@ func ConsumeFeedPush() {
 	if err := ch.Qos(prefetch, 0, false); err != nil {
 		log.Printf("[FeedConsumer] Failed to set Qos: %v", err)
 	}
-	msgs, err := ch.Consume(q.Name, "", false, false, false, false, nil)
+
+	consumerTag := fmt.Sprintf("feed-consumer-%s-%d", queueName, os.Getpid())
+	msgs, err := ch.Consume(q.Name, consumerTag, false, false, false, false, nil)
 	if err != nil {
-		log.Printf("[FeedConsumer] Failed to consume: %v", err)
-		return
+		return fmt.Errorf("consume %s: %w", q.Name, err)
 	}
-	log.Printf("[FeedConsumer] Consuming with prefetch=%d", prefetch)
+	log.Printf("[FeedConsumer] Consuming queue=%s routingKey=%s prefetch=%d tag=%s", q.Name, routingKey, prefetch, consumerTag)
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			log.Printf("[FeedConsumer] Cancelling consumer %s for graceful shutdown...", consumerTag)
+			_ = ch.Cancel(consumerTag, false)
+		case <-done:
+		}
+	}()
 
 	for msg := range msgs {
 		var article models.Article
@@ -620,6 +728,7 @@ func ConsumeFeedPush() {
 
 		msg.Ack(false)
 	}
+	return nil
 }
 
 // pushArticleToTimelines 简单全量推送（BigVSvc 不可用时的降级方案）
@@ -823,6 +932,7 @@ func fillFeedWithMutex(ctx *gin.Context, userID uint, need int, excludeIDs []uin
 	//    被 DEL，下一个落到这里的请求又能抢到锁，重复扫库。
 	//    加上这一步之后，一个缓存周期（30s）内每个用户最多重建一次。
 	if cached, ok := readCachedArticles(cacheKey); ok {
+		metrics.RecordFeedRead("pull_fresh", 1)
 		return trimCached(cached, need, excludeIDs)
 	}
 
@@ -831,11 +941,13 @@ func fillFeedWithMutex(ctx *gin.Context, userID uint, need int, excludeIDs []uin
 	locked, err := global.RedisDB.SetNX(feedCtx, mutexKey, token, feedLockTTL).Result()
 	if err != nil {
 		// Redis 故障降级：放弃加锁，直接查（容忍瞬时击穿）
+		metrics.RecordFeedRead("pull_db", 1)
 		return rebuildFeed(userID, need, excludeIDs, cursor)
 	}
 
 	if locked {
 		// 按候选池大小重建并缓存，再裁剪出本次需要的 need 条返回
+		metrics.RecordFeedRead("pull_db", 1)
 		pool := rebuildFeed(userID, feedPoolSize(need), excludeIDs, cursor)
 		if !writeCachedArticles(cacheKey, staleKey, pool) {
 			// 缓存没写成功：继续占着锁只会让其他请求白白自旋整个 TTL。
@@ -855,8 +967,10 @@ func fillFeedWithMutex(ctx *gin.Context, userID uint, need int, excludeIDs []uin
 		if cursor == nil && BigVSvc != nil {
 			if n, mErr := BigVSvc.MaterializeInbox(userID, pool); mErr != nil {
 				// 物化失败不影响本次响应（pool 本来就要返回），下次请求会再重建
+				metrics.RecordReturningRebuild(false)
 				log.Printf("[Feed] materialize inbox for user %d failed: %v", userID, mErr)
 			} else if n > 0 {
+				metrics.RecordReturningRebuild(true)
 				log.Printf("[Feed] materialized %d articles into feed:timeline:%d", n, userID)
 			}
 		}
@@ -878,6 +992,7 @@ func fillFeedWithMutex(ctx *gin.Context, userID uint, need int, excludeIDs []uin
 	for time.Now().Before(deadline) {
 		time.Sleep(interval)
 		if cached, ok := readCachedArticles(cacheKey); ok {
+			metrics.RecordFeedRead("pull_fresh", 1)
 			return trimCached(cached, need, excludeIDs)
 		}
 		if interval < feedSpinMax {
@@ -891,6 +1006,7 @@ func fillFeedWithMutex(ctx *gin.Context, userID uint, need int, excludeIDs []uin
 	// ④ 超时降级：退回陈旧缓存（最多 10 分钟前的那一份）。
 	//    v1 这里 return nil —— 用户白屏，而且日志之外没有任何信号。
 	if stale, ok := readCachedArticles(staleKey); ok {
+		metrics.RecordFeedRead("pull_stale", 1)
 		log.Printf("[Feed] fillFeedWithMutex timeout for user %d, served stale cache", userID)
 		return trimCached(stale, need, excludeIDs)
 	}

@@ -1,0 +1,319 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: monitoring
+data:
+  prometheus.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        uid: prometheus
+        access: proxy
+        url: http://prometheus.monitoring.svc.cluster.local:9090
+        isDefault: true
+        editable: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards-provider
+  namespace: monitoring
+data:
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: "feed-forum"
+        orgId: 1
+        folder: "Feed Forum"
+        type: file
+        disableDeletion: false
+        updateIntervalSeconds: 15
+        options:
+          path: /var/lib/grafana/dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-feed-forum
+  namespace: monitoring
+data:
+  feed-forum-overview.json: |
+    {
+      "uid": "feed-forum-overview",
+      "title": "Feed Forum - Cloud-Native Observability",
+      "tags": ["feed-forum", "kubernetes", "operator"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "5s",
+      "time": { "from": "now-15m", "to": "now" },
+      "panels": [
+        {
+          "type": "row",
+          "title": "1. API Entry SLO (RED Metrics)",
+          "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 },
+          "id": 100
+        },
+        {
+          "id": 1,
+          "type": "timeseries",
+          "title": "HTTP QPS by Route & Status",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 1, "w": 12, "h": 7 },
+          "targets": [
+            {
+              "expr": "sum by (route, status) (rate(http_requests_total[1m]))",
+              "legendFormat": "{{route}} [{{status}}]"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "reqps" } }
+        },
+        {
+          "id": 2,
+          "type": "timeseries",
+          "title": "API Latency P50 / P95 / P99 (Cross-Pod Histogram)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 12, "y": 1, "w": 12, "h": 7 },
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket[1m])))",
+              "legendFormat": "P50"
+            },
+            {
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[1m])))",
+              "legendFormat": "P95"
+            },
+            {
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket[1m])))",
+              "legendFormat": "P99"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" } }
+        },
+        {
+          "type": "row",
+          "title": "2. Feed Read Layering & Active-Reader Filter Efficiency",
+          "gridPos": { "x": 0, "y": 8, "w": 24, "h": 1 },
+          "id": 200
+        },
+        {
+          "id": 3,
+          "type": "timeseries",
+          "title": "Feed Read Path Hits by Layer (Timeline / Outbox L1 / Pull)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 9, "w": 12, "h": 7 },
+          "targets": [
+            {
+              "expr": "sum by (source) (rate(feed_read_source_total[1m]))",
+              "legendFormat": "{{source}}"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" } }
+        },
+        {
+          "id": 4,
+          "type": "timeseries",
+          "title": "Fanout Follower Deliveries (Pushed vs Skipped Inactive)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 12, "y": 9, "w": 8, "h": 7 },
+          "targets": [
+            {
+              "expr": "sum by (result) (rate(feed_fanout_followers_total[1m]))",
+              "legendFormat": "{{result}}"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" } }
+        },
+        {
+          "id": 5,
+          "type": "stat",
+          "title": "Inactive Filter Savings Rate",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 20, "y": 9, "w": 4, "h": 7 },
+          "targets": [
+            {
+              "expr": "100 * sum(increase(feed_fanout_followers_total{result=\"skipped_inactive\"}[15m])) / clamp_min(sum(increase(feed_fanout_followers_total[15m])), 1)",
+              "legendFormat": "Saved %"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 } }
+        },
+        {
+          "type": "row",
+          "title": "3. Sharded FeedWorker Throughput & RabbitMQ Queue Backlog",
+          "gridPos": { "x": 0, "y": 16, "w": 24, "h": 1 },
+          "id": 300
+        },
+        {
+          "id": 6,
+          "type": "timeseries",
+          "title": "RabbitMQ Queue Backlog (Per-Shard Skew Detection)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 17, "w": 8, "h": 7 },
+          "targets": [
+            {
+              "expr": "rabbitmq_queue_messages_ready{queue=~\"feed\\\\.push\\\\.shard.*|notification\\\\.queue|like\\\\.sync\\\\.queue\"}",
+              "legendFormat": "{{queue}}"
+            }
+          ]
+        },
+        {
+          "id": 7,
+          "type": "timeseries",
+          "title": "ABC Fanout Route Rate (by Strategy & Shard)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 8, "y": 17, "w": 8, "h": 7 },
+          "targets": [
+            {
+              "expr": "sum by (strategy, shard) (rate(feed_fanout_route_total[1m]))",
+              "legendFormat": "{{strategy}} [shard {{shard}}]"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "ops" } }
+        },
+        {
+          "id": 8,
+          "type": "timeseries",
+          "title": "Fanout Execution P95 Duration (by Strategy & Shard)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 16, "y": 17, "w": 8, "h": 7 },
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.95, sum by (le, strategy, shard) (rate(feed_fanout_duration_seconds_bucket[1m])))",
+              "legendFormat": "{{strategy}} [shard {{shard}}]"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "s" } }
+        },
+        {
+          "type": "row",
+          "title": "4. Backpressure, Reliability & Go Runtime",
+          "gridPos": { "x": 0, "y": 24, "w": 24, "h": 1 },
+          "id": 400
+        },
+        {
+          "id": 9,
+          "type": "timeseries",
+          "title": "Worker Backpressure (Pool Pending / Retry Depth / Open Breakers)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 0, "y": 25, "w": 8, "h": 7 },
+          "targets": [
+            { "expr": "feed_worker_pool_pending", "legendFormat": "pool_pending [shard {{shard}}]" },
+            { "expr": "feed_retry_queue_depth", "legendFormat": "retry_depth [shard {{shard}}]" },
+            { "expr": "feed_circuit_breakers_open", "legendFormat": "breakers_open [shard {{shard}}]" }
+          ]
+        },
+        {
+          "id": 10,
+          "type": "timeseries",
+          "title": "Transactional Outbox & ActiveWindow Dirty Buffer",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 8, "y": 25, "w": 8, "h": 7 },
+          "targets": [
+            { "expr": "max by (status) (outbox_messages_count)", "legendFormat": "outbox {{status}}" },
+            { "expr": "sum(active_window_dirty_size)", "legendFormat": "active_window_dirty" }
+          ]
+        },
+        {
+          "id": 11,
+          "type": "timeseries",
+          "title": "Go Heap In-Use Memory (by Pod)",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "x": 16, "y": 25, "w": 8, "h": 7 },
+          "targets": [
+            {
+              "expr": "go_memstats_heap_inuse_bytes{namespace=\"feed-forum\"}",
+              "legendFormat": "{{pod}}"
+            }
+          ],
+          "fieldConfig": { "defaults": { "unit": "bytes" } }
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  type: NodePort
+  selector:
+    app: grafana
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+      nodePort: 30300
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:11.3.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              value: "admin"
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              value: "admin"
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "true"
+            - name: GF_AUTH_ANONYMOUS_ORG_ROLE
+              value: "Admin"
+            - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH
+              value: "/var/lib/grafana/dashboards/feed-forum-overview.json"
+          ports:
+            - name: http
+              containerPort: 3000
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "384Mi"
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          volumeMounts:
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+            - name: dashboards-provider
+              mountPath: /etc/grafana/provisioning/dashboards
+            - name: dashboard-json
+              mountPath: /var/lib/grafana/dashboards
+      volumes:
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+        - name: dashboards-provider
+          configMap:
+            name: grafana-dashboards-provider
+        - name: dashboard-json
+          configMap:
+            name: grafana-dashboard-feed-forum

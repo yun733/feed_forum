@@ -1,0 +1,31 @@
+apiVersion: feed.exchangeapp.io/v1alpha1
+kind: FeedWorker
+metadata:
+  name: zhihu-feed-worker
+  namespace: feed-forum
+spec:
+  shardCount: 2
+  image: exchangeapp:v3
+  imagePullPolicy: IfNotPresent
+  queuePrefix: "feed.push.shard"
+  metricsPort: 9091
+  redisAddr: "redis.infra.svc.cluster.local:6379"
+  secretName: "feed-secrets"
+  feedConfig:
+    tierAMaxFollowers: 5000
+    tierCMinFollowers: 500000
+    inboxMemoryBudgetMB: 256
+    timelineMaxItems: 500
+    fanoutBatchSize: 1000
+    fanoutTimeoutMs: 1000
+    consumerPrefetch: 32
+    materializeActiveOnly: true
+    fanoutMaxRetries: 3
+    fanoutRetryScanMs: 10000
+  resources:
+    requests:
+      cpu: "150m"
+      memory: "256Mi"
+    limits:
+      cpu: "1000m"
+      memory: "512Mi"
