@@ -349,10 +349,6 @@ func (s *BigVFanoutService) MaterializeInbox(userID uint, articles []models.Arti
 //	   实测 10 万行 408ms → 1000 万行约 41 秒且不可中断。
 //	   改成按 follower_id 游标分页，内存恒定为一个 batch，且随时可中断。
 func (s *BigVFanoutService) pushToTimelines(article models.Article) (pushed int, skippedInactive int, err error) {
-	batchSize := s.cfg.Feed.FanoutBatchSize
-	if batchSize <= 0 {
-		batchSize = 1000
-	}
 	score := float64(article.CreatedAt.Unix())
 	member := strconv.Itoa(int(article.ID))
 	maxItems := int64(s.cfg.Feed.TimelineMaxItems)

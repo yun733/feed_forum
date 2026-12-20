@@ -6,6 +6,9 @@ nodes:
   # 这样在 Windows 本机浏览器 / curl 可直接访问 API、RabbitMQ 控制台、Grafana
   - role: control-plane
     extraPortMappings:
+      - containerPort: 30080 # feed-frontend HTTP (http://localhost:30080)
+        hostPort: 30080
+        protocol: TCP
       - containerPort: 30090 # feed-api HTTP (http://localhost:30090)
         hostPort: 30090
         protocol: TCP
@@ -17,6 +20,9 @@ nodes:
         protocol: TCP
       - containerPort: 30900 # 预留给 Phase 3 Prometheus (http://localhost:30900)
         hostPort: 30900
+        protocol: TCP
+      - containerPort: 30443 # Argo CD Web UI (https://localhost:30443)
+        hostPort: 30443
         protocol: TCP
   # 2 个工作节点：用于真实演练跨节点调度、反亲和性、Service 跨节点转发与滚动更新
   - role: worker

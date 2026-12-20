@@ -122,7 +122,6 @@ func (s *FeedPullService) PullArticles(userID uint, limit int, excludeIDs []uint
 		}
 
 		if len(batch) == 0 {
-			scannedAll = true
 			break
 		}
 
@@ -218,7 +217,6 @@ func (s *FeedPullService) PullFromInactiveUsers(userID uint, limit int, excludeI
 			Find(&batch)
 
 		if len(batch) == 0 {
-			scannedAll = true
 			break
 		}
 

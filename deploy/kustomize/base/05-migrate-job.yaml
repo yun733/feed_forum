@@ -1,0 +1,41 @@
+# Schema 迁移专用 Job（Argo CD Sync Hook + Wave 0）：
+# 1. 排在 ConfigMap/Secret/Operator (Wave -1) 之后、业务 API/Worker (Wave 1) 之前执行；
+# 2. BeforeHookCreation 确保每次发版先清理旧 Job 再按新镜像重建，规避 K8s Job spec.template 不可变报错；
+# 3. 迁移失败时 Argo CD 直接中止发布，旧版本业务 Pod 零影响。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: feed-db-migrate
+  namespace: feed-forum
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "0"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 5
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: feed-db-migrate
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: exchangeapp:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--role=migrate"
+            - "--config=/etc/exchangeapp/config.yml"
+          envFrom:
+            - secretRef:
+                name: feed-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /etc/exchangeapp/config.yml
+              subPath: config.yml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: feed-config

@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: async-worker
+  namespace: feed-forum
+  labels:
+    app: async-worker
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: async-worker
+  template:
+    metadata:
+      labels:
+        app: async-worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: async-worker
+          image: exchangeapp:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--role=async-worker"
+            - "--config=/etc/exchangeapp/config.yml"
+          env:
+            - name: GOMEMLIMIT
+              value: "200MiB"
+          envFrom:
+            - secretRef:
+                name: feed-secrets
+          ports:
+            - name: admin
+              containerPort: 9091
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/exchangeapp/config.yml
+              subPath: config.yml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: feed-config

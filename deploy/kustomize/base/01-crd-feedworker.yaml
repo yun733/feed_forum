@@ -1,0 +1,182 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: feedworkers.feed.exchangeapp.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  group: feed.exchangeapp.io
+  names:
+    kind: FeedWorker
+    listKind: FeedWorkerList
+    plural: feedworkers
+    singular: feedworker
+    shortNames:
+      - fw
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Shards
+          type: integer
+          jsonPath: .spec.shardCount
+        - name: Ready
+          type: integer
+          jsonPath: .status.readyShards
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: ConfigHash
+          type: string
+          jsonPath: .status.configHash
+        - name: Image
+          type: string
+          jsonPath: .spec.image
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: FeedWorker 声明式管理 Feed 推拉分层分片推送集群。
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - shardCount
+                - image
+              properties:
+                shardCount:
+                  type: integer
+                  format: int32
+                  minimum: 1
+                  maximum: 64
+                  default: 2
+                  description: 分片总数（同步决定 StatefulSet 副本数与 config.yml 中的 feed.shard_count）
+                image:
+                  type: string
+                  minLength: 1
+                  description: Worker 容器镜像（例如 ghcr.io/yun733/feed_forum-backend:sha-xxxx）
+                imagePullPolicy:
+                  type: string
+                  enum: ["Always", "IfNotPresent", "Never"]
+                  default: IfNotPresent
+                queuePrefix:
+                  type: string
+                  default: "feed.push.shard"
+                  description: RabbitMQ 分片队列与路由键前缀
+                metricsPort:
+                  type: integer
+                  format: int32
+                  minimum: 1024
+                  maximum: 65535
+                  default: 9091
+                  description: 内部管理/探针/Prometheus 指标端口
+                redisAddr:
+                  type: string
+                  default: "redis.infra.svc.cluster.local:6379"
+                secretName:
+                  type: string
+                  default: "feed-secrets"
+                feedConfig:
+                  type: object
+                  properties:
+                    tierAMaxFollowers:
+                      type: integer
+                      minimum: 1
+                      default: 5000
+                    tierCMinFollowers:
+                      type: integer
+                      minimum: 1
+                      default: 500000
+                    inboxMemoryBudgetMB:
+                      type: integer
+                      minimum: 16
+                      default: 256
+                    timelineMaxItems:
+                      type: integer
+                      minimum: 10
+                      default: 500
+                    fanoutBatchSize:
+                      type: integer
+                      minimum: 1
+                      default: 1000
+                    fanoutTimeoutMs:
+                      type: integer
+                      minimum: 100
+                      default: 1000
+                    consumerPrefetch:
+                      type: integer
+                      minimum: 1
+                      default: 32
+                    materializeActiveOnly:
+                      type: boolean
+                      default: true
+                    fanoutMaxRetries:
+                      type: integer
+                      minimum: 0
+                      default: 3
+                    fanoutRetryScanMs:
+                      type: integer
+                      minimum: 1000
+                      default: 10000
+                resources:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                desiredShards:
+                  type: integer
+                  format: int32
+                readyShards:
+                  type: integer
+                  format: int32
+                currentShards:
+                  type: integer
+                  format: int32
+                updatedShards:
+                  type: integer
+                  format: int32
+                phase:
+                  type: string
+                configHash:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                      - lastTransitionTime
+                      - reason
+                      - message
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                      message:
+                        type: string

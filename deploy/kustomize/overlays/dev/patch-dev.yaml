@@ -1,0 +1,8 @@
+# Kind 本地环境节省资源：前端保持 1 副本，后端 API 维持 2 副本以便演练零停机滚动发布
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feed-frontend
+  namespace: feed-forum
+spec:
+  replicas: 1

@@ -64,7 +64,7 @@ spec:
                 image:
                   type: string
                   minLength: 1
-                  description: Worker 容器镜像（例如 exchangeapp:v2）
+                  description: Worker 容器镜像（例如 ghcr.io/yun733/feed_forum-backend:sha-xxxx）
                 imagePullPolicy:
                   type: string
                   enum: ["Always", "IfNotPresent", "Never"]

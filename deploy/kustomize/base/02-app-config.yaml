@@ -1,0 +1,71 @@
+# 非敏感业务配置放 ConfigMap；敏感凭据（DSN / MQ 密码 / JWT 密钥）拆到 Secret
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: feed-config
+  namespace: feed-forum
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  config.yml: |
+    app:
+      name: ZhihuForum
+      port: "9090"
+      admin_port: "9091"
+      cors_origins:
+        - "http://localhost:5173"
+        - "http://localhost:8080"
+        - "http://localhost:30080"
+        - "http://localhost:30090"
+      # 配合 preStop sleep 5 使用，这里再留 2s 缓冲即可
+      shutdown_drain_sec: 2
+
+    database:
+      MaxIdleConns: 10
+      MaxOpenConns: 50
+
+    redis:
+      # K8s CoreDNS 跨 namespace 服务发现：<service>.<namespace>.svc.cluster.local
+      addr: "redis.infra.svc.cluster.local:6379"
+      db: 0
+
+    feed:
+      tier_a_max_followers: 5000
+      tier_c_min_followers: 500000
+      inbox_memory_budget_mb: 256
+      timeline_bytes_per_user: 44558
+      dau_estimate: 5000
+      timeline_max_items: 500
+      timeline_ttl_days: 30
+      cold_timeline_ttl_days: 30
+      fanout_batch_size: 1000
+      fanout_timeout_ms: 1000
+      cursor_page_size: 20
+      outbox_ttl_days: 30
+      outbox_max_items: 500
+      outbox_fetch_limit: 50
+      max_tier_c_authors_per_user: 100
+      tier_c_set_cache_ttl_seconds: 60
+      materialize_active_only: true
+      consumer_prefetch: 32
+      fanout_max_retries: 3
+      fanout_retry_scan_ms: 10000
+      # 开启 2 分片模式：API 按 authorID % 2 路由，feed-worker StatefulSet 0/1 独占消费
+      shard_count: 2
+      shard_id: -1
+      queue_prefix: "feed.push.shard"
+---
+# 演示环境默认凭据；生产环境应配合 SealedSecrets / External Secrets Operator 注入
+apiVersion: v1
+kind: Secret
+metadata:
+  name: feed-secrets
+  namespace: feed-forum
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+type: Opaque
+stringData:
+  DATABASE_DSN: "root:feedrootpassword@tcp(mysql.infra.svc.cluster.local:3306)/exchangeapp?charset=utf8mb4&parseTime=True&loc=Local"
+  RABBITMQ_URL: "amqp://guest:guest@rabbitmq.infra.svc.cluster.local:5672/"
+  REDIS_PASSWORD: ""
+  APP_JWTSECRET: "kind-demo-jwt-secret-change-in-prod"

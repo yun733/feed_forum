@@ -10,16 +10,19 @@ ENV GOPROXY=${GOPROXY} \
 WORKDIR /src
 
 COPY . .
-RUN if [ -d vendor ]; then \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    if [ -d vendor ]; then \
         go build -mod=vendor -trimpath -ldflags="-s -w" -o /out/manager ./cmd/main.go; \
     else \
         go mod download && go build -trimpath -ldflags="-s -w" -o /out/manager ./cmd/main.go; \
     fi
 
 # ==================== Stage 2: Runtime ====================
-FROM alpine:3.20
+FROM alpine:3.22
 
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates tzdata \
     && addgroup -g 10001 -S appgroup \
     && adduser -u 10001 -S appuser -G appgroup
 

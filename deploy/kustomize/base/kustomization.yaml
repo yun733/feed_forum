@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# 扩展 Kustomize 内置 images transformer，支持重写自定义 CRD (FeedWorker) 的 spec.image 字段，
+# 确保 API、AsyncWorker、Migrate Job 与 Operator 托管的分片 Worker 版本原子对齐。
+configurations:
+  - kustomize-config.yaml
+
+resources:
+  - 00-namespace.yaml
+  - 01-crd-feedworker.yaml
+  - 02-app-config.yaml
+  - 03-operator-rbac.yaml
+  - 04-operator.yaml
+  - 05-migrate-job.yaml
+  - 06-feed-api.yaml
+  - 07-async-worker.yaml
+  - 08-feedworker-cr.yaml
+  - 09-feed-frontend.yaml

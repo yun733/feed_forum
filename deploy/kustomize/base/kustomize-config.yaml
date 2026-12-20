@@ -1,0 +1,5 @@
+# 告诉 Kustomize：FeedWorker CRD 的 spec.image 也是镜像字段，
+# 执行 overlays 里的 images: 重写时与 Deployment/Job 保持同步更新。
+images:
+  - path: spec/image
+    kind: FeedWorker

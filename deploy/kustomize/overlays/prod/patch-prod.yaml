@@ -1,0 +1,35 @@
+# 生产环境更高副本数与资源配额（注：若在生产扩大 FeedWorker.spec.shardCount，需同步更新 feed-config 的 feed.shard_count）
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feed-api
+  namespace: feed-forum
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: api
+          resources:
+            requests:
+              cpu: "300m"
+              memory: "512Mi"
+            limits:
+              cpu: "1500m"
+              memory: "1Gi"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: async-worker
+  namespace: feed-forum
+spec:
+  replicas: 2
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feed-frontend
+  namespace: feed-forum
+spec:
+  replicas: 2

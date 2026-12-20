@@ -1,0 +1,122 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: feed-api
+  namespace: feed-forum
+  labels:
+    app: feed-api
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  type: NodePort
+  selector:
+    app: feed-api
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+      nodePort: 30090
+    - name: admin
+      port: 9091
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feed-api
+  namespace: feed-forum
+  labels:
+    app: feed-api
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  replicas: 2
+  # 零停机滚动更新：先起 1 个新 Pod 并等 Readiness 通过，再下 1 个旧 Pod
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: feed-api
+  template:
+    metadata:
+      labels:
+        app: feed-api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      # 软反亲和：尽量把多个 API 副本打散到不同 worker 节点，单节点故障不中断服务
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: feed-api
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: api
+          image: exchangeapp:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--role=api"
+            - "--config=/etc/exchangeapp/config.yml"
+          env:
+            - name: GIN_MODE
+              value: "release"
+            - name: GOMEMLIMIT
+              value: "400MiB"
+          envFrom:
+            - secretRef:
+                name: feed-secrets
+          ports:
+            - name: http
+              containerPort: 9090
+            - name: admin
+              containerPort: 9091
+          resources:
+            requests:
+              cpu: "150m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            failureThreshold: 15
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/exchangeapp/config.yml
+              subPath: config.yml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: feed-config

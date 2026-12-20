@@ -1,0 +1,26 @@
+# 生产环境可用性保护：节点维护/驱逐时保障核心流量入口至少存活指定副本数
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: feed-api-pdb
+  namespace: feed-forum
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: feed-api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: feed-frontend-pdb
+  namespace: feed-forum
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: feed-frontend

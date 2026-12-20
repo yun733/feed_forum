@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# 基础设施层（有状态组件）与业务应用层彻底解耦：
+# 避免业务 CI/CD 自动同步或 Prune 操作误触 MySQL / Redis / RabbitMQ。
+resources:
+  - 00-namespace.yaml
+  - 01-mysql.yaml
+  - 02-redis.yaml
+  - 03-rabbitmq.yaml
