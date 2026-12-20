@@ -20,6 +20,12 @@ RUN npm run build
 # 使用官方非 root Nginx 镜像（UID 101，监听 8080 端口，基于受支持的 Alpine 3.22），符合 K8s 最小权限安全基线
 FROM nginxinc/nginx-unprivileged:alpine3.22
 
+# 构建期临时切 root 执行 apk upgrade 拉齐 Alpine 安全补丁（修复 OpenSSL CVE-2026-31789 等 OS 漏洞），
+# 随后切回数字 UID 101 运行（数字 UID 可直接通过 K8s runAsNonRoot: true 校验）
+USER root
+RUN apk upgrade --no-cache
+USER 101
+
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /src/dist /usr/share/nginx/html
 
