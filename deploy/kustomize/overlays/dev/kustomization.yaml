@@ -10,7 +10,7 @@ images:
     newTag: sha-7b4d386
   - name: feedworker-operator
     newName: ghcr.io/yun733/feed_forum-operator
-    newTag: main
+    newTag: sha-87bdc4a
   - name: feed-frontend
     newName: ghcr.io/yun733/feed_forum-frontend
     newTag: sha-c814f52
