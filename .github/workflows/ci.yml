@@ -1,0 +1,257 @@
+name: CI Quality Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "**.pdf"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "**.pdf"
+  workflow_dispatch:
+
+# 最小权限原则：CI 质量门禁仅需读取仓库代码，不授予写仓库或集群凭证权限
+permissions:
+  contents: read
+
+# 并发防堆积：PR 分支新提交自动取消旧流水线节省 Runner 配额；main 分支保留完整审计记录
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # ==================== 1. 后端服务 CI（静态检查 + 竞态测试 + Redis 集成测试） ====================
+  backend-ci:
+    name: Backend (Go Lint + Race & Redis Tests)
+    runs-on: ubuntu-latest
+    # 挂载临时 Redis 服务容器，让 AuthorOutbox / MaterializeInbox / ActiveWindow 集成测试在 CI 中真实运行而非跳过
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: EXCHANGEAPP/go.mod
+          cache-dependency-path: EXCHANGEAPP/go.sum
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.5.0
+          working-directory: EXCHANGEAPP
+          args: --config=${{ github.workspace }}/.golangci.yml
+
+      - name: Run go vet
+        working-directory: EXCHANGEAPP
+        run: go vet ./...
+
+      - name: Run unit & Redis integration tests with race detector
+        working-directory: EXCHANGEAPP
+        # -p 1 串行包级执行，避免 services 与 utils 包并发 FlushDB(15) 相互干扰
+        run: |
+          go test -race -p 1 -count=1 -v -coverprofile=coverage.out ./...
+          echo "### Backend Test Coverage" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          go tool cover -func=coverage.out | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify release binary compilation
+        working-directory: EXCHANGEAPP
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/exchangeapp .
+
+  # ==================== 2. Operator CI（静态检查 + Reconcile 状态机竞态测试） ====================
+  operator-ci:
+    name: Operator (Go Lint + Reconcile Race Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.5.0
+          working-directory: operator
+          args: --config=${{ github.workspace }}/.golangci.yml
+
+      - name: Run go vet
+        working-directory: operator
+        run: go vet ./...
+
+      - name: Run Operator Reconcile tests with race detector
+        working-directory: operator
+        run: |
+          go test -race -count=1 -v -coverprofile=coverage.out ./...
+          echo "### Operator Test Coverage" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          go tool cover -func=coverage.out | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify Operator binary compilation
+        working-directory: operator
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/manager ./cmd/main.go
+
+  # ==================== 3. 前端 CI（TypeScript 类型检查 + Vite 生产构建） ====================
+  frontend-ci:
+    name: Frontend (Vue TypeScript + Vite Build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: Exchangeapp_frontend/package-lock.json
+
+      - name: Install dependencies (deterministic lockfile)
+        working-directory: Exchangeapp_frontend
+        run: npm ci
+
+      - name: TypeScript type check
+        working-directory: Exchangeapp_frontend
+        run: npx vue-tsc --noEmit
+
+      - name: Verify production bundle build
+        working-directory: Exchangeapp_frontend
+        run: npm run build
+
+  # ==================== 4. K8s 清单与自研 CRD Schema 门禁 ====================
+  k8s-manifest-ci:
+    name: K8s Manifests (Kustomize + kubeconform + Policy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Verify Operator CRD matches GitOps base CRD
+        shell: bash
+        run: |
+          set -euo pipefail
+          diff -u \
+            <(yq '.spec' operator/config/crd/feed.exchangeapp.io_feedworkers.yaml) \
+            <(yq '.spec' deploy/kustomize/base/01-crd-feedworker.yaml)
+          echo "CRD spec in operator/ and deploy/kustomize/base/ are in sync."
+
+      - name: Extract FeedWorker CRD OpenAPI Schema for kubeconform
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/crd-schemas
+          yq -o=json '.spec.versions[0].schema.openAPIV3Schema' \
+            deploy/kustomize/base/01-crd-feedworker.yaml \
+            > /tmp/crd-schemas/feedworker_v1alpha1.json
+
+      - name: Render Kustomize overlays & validate with kubeconform
+        shell: bash
+        run: |
+          set -euo pipefail
+          KUBECONFORM_ARGS=(
+            -strict
+            -summary
+            -kubernetes-version 1.32.0
+            -schema-location '/tmp/crd-schemas/{{ .ResourceKind }}_{{ .ResourceAPIVersion }}.json'
+            -schema-location default
+          )
+
+          for target in deploy/kustomize/infra deploy/kustomize/overlays/dev deploy/kustomize/overlays/prod; do
+            echo "=== Validating ${target} ==="
+            kubectl kustomize "${target}" | kubeconform "${KUBECONFORM_ARGS[@]}"
+          done
+
+          echo "=== Validating deploy/monitoring ==="
+          kubeconform "${KUBECONFORM_ARGS[@]}" deploy/monitoring/*.yaml
+
+      - name: Enforce SRE manifest guardrails
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEV_YAML=$(kubectl kustomize deploy/kustomize/overlays/dev)
+          PROD_YAML=$(kubectl kustomize deploy/kustomize/overlays/prod)
+
+          # 规则 1：禁止在 dev / prod 中使用 :latest 可变镜像标签
+          if echo "${DEV_YAML}" | grep -Eq '^\s*image:\s*.*:latest\s*$'; then
+            echo "::error::Mutable :latest image tag detected in dev overlay"
+            exit 1
+          fi
+          if echo "${PROD_YAML}" | grep -Eq '^\s*image:\s*.*:latest\s*$'; then
+            echo "::error::Mutable :latest image tag detected in prod overlay"
+            exit 1
+          fi
+
+          # 规则 2：校验自定义 CRD (FeedWorker) 的 spec.image 已被 Kustomize 同步重写至 GHCR
+          DEV_FW_IMG=$(echo "${DEV_YAML}" | yq 'select(.kind == "FeedWorker") | .spec.image' | awk 'NF{print; exit}')
+          PROD_FW_IMG=$(echo "${PROD_YAML}" | yq 'select(.kind == "FeedWorker") | .spec.image' | awk 'NF{print; exit}')
+          echo "FeedWorker image -> dev=${DEV_FW_IMG}, prod=${PROD_FW_IMG}"
+          [[ "${DEV_FW_IMG}" == ghcr.io/yun733/feed_forum-backend:* ]] || {
+            echo "::error::FeedWorker spec.image was not rewritten in dev overlay: ${DEV_FW_IMG}"
+            exit 1
+          }
+          [[ "${PROD_FW_IMG}" == ghcr.io/yun733/feed_forum-backend:* ]] || {
+            echo "::error::FeedWorker spec.image was not rewritten in prod overlay: ${PROD_FW_IMG}"
+            exit 1
+          }
+
+          # 规则 3：校验生产环境包含高可用 PodDisruptionBudget
+          PDB_COUNT=$(echo "${PROD_YAML}" | grep -c '^kind: PodDisruptionBudget$')
+          echo "Prod PodDisruptionBudget count=${PDB_COUNT}"
+          [[ "${PDB_COUNT}" -ge 2 ]] || {
+            echo "::error::Expected at least 2 PodDisruptionBudgets in prod overlay, got ${PDB_COUNT}"
+            exit 1
+          }
+
+  # ==================== 5. 统一门禁汇总（用于配置 GitHub Branch Protection Required Check） ====================
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    needs: [backend-ci, operator-ci, frontend-ci, k8s-manifest-ci]
+    if: always()
+    steps:
+      - name: Evaluate quality gate results
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## CI Quality Gate Summary"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| backend-ci | ${{ needs.backend-ci.result }} |"
+            echo "| operator-ci | ${{ needs.operator-ci.result }} |"
+            echo "| frontend-ci | ${{ needs.frontend-ci.result }} |"
+            echo "| k8s-manifest-ci | ${{ needs.k8s-manifest-ci.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${{ needs.backend-ci.result }}" != "success" ]] || \
+             [[ "${{ needs.operator-ci.result }}" != "success" ]] || \
+             [[ "${{ needs.frontend-ci.result }}" != "success" ]] || \
+             [[ "${{ needs.k8s-manifest-ci.result }}" != "success" ]]; then
+            echo "::error::One or more CI quality gate jobs failed."
+            exit 1
+          fi

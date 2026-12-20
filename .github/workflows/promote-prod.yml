@@ -1,0 +1,88 @@
+name: Promote Dev to Prod (GitOps PR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      override_tag:
+        description: "可选：指定统一晋级标签（如 sha-a1b2c3d）；留空则自动同步 dev 当前已验证版本"
+        required: false
+        default: ""
+        type: string
+      release_note:
+        description: "本次生产发布说明（将写入自动创建的晋级 PR 描述）"
+        required: false
+        default: "Promote verified dev images to production overlay"
+        type: string
+
+# 生产环境晋级绝不直接 push main，只创建 Pull Request 交由 SRE 审批与 CI Gate 校验
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  promote-prod:
+    name: Create Prod Promotion PR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Sync verified image tags to prod overlay
+        id: sync
+        shell: bash
+        env:
+          OVERRIDE_TAG: ${{ inputs.override_tag }}
+        run: |
+          set -euo pipefail
+          DEV_FILE="deploy/kustomize/overlays/dev/kustomization.yaml"
+          PROD_FILE="deploy/kustomize/overlays/prod/kustomization.yaml"
+
+          for KNAME in exchangeapp feedworker-operator feed-frontend; do
+            if [[ -n "${OVERRIDE_TAG}" ]]; then
+              NEW_TAG="${OVERRIDE_TAG}"
+            else
+              NEW_TAG=$(KNAME="${KNAME}" yq '.images[] | select(.name == strenv(KNAME)) | .newTag' "${DEV_FILE}")
+            fi
+            if [[ "${NEW_TAG}" == "latest" || "${NEW_TAG}" == "main" || -z "${NEW_TAG}" ]]; then
+              echo "::error::Refusing to promote mutable/empty tag '${NEW_TAG}' for ${KNAME} to prod. Run dev release first or specify an immutable override_tag."
+              exit 1
+            fi
+            echo "Promoting ${KNAME} -> ${NEW_TAG}"
+            KNAME="${KNAME}" TAG="${NEW_TAG}" \
+              yq -i '(.images[] | select(.name == strenv(KNAME))).newTag = strenv(TAG)' "${PROD_FILE}"
+          done
+
+          # 校验 prod overlay 渲染无误
+          kubectl kustomize deploy/kustomize/overlays/prod > /dev/null
+
+          SUMMARY=$(yq '.images[] | "- `" + .newName + ":" + .newTag + "`"' "${PROD_FILE}")
+          {
+            echo "summary<<EOF"
+            echo "${SUMMARY}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          git diff "${PROD_FILE}"
+
+      - name: Open Promotion Pull Request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: gitops/promote-prod
+          delete-branch: true
+          commit-message: "chore(release): promote verified dev images to prod"
+          title: "chore(release): promote dev images to production"
+          body: |
+            ## Production GitOps Promotion
+
+            ${{ inputs.release_note }}
+
+            ### Target Production Images
+            ${{ steps.sync.outputs.summary }}
+
+            ### Release Checklist
+            - [ ] Dev 环境（Kind + Grafana）已完成功能与零中断发布验证
+            - [ ] 本 PR 的 `CI Gate`（含 `k8s-manifest-ci` Schema 与 PDB 校验）已全部通过
+            - [ ] SRE 值班评审确认后合入 `main`

@@ -1,0 +1,26 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  # 显式启用高信噪比正确性与资源泄漏检查器（SRE 关注内存/FD/连接泄漏与并发缺陷）
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - ineffassign
+    - bodyclose
+    - sqlclosecheck
+  settings:
+    staticcheck:
+      checks:
+        # 启用全部 SA* 缺陷检查，排除 SA1019（上游第三方库弃用提示）避免阻塞存量代码
+        - "SA*"
+        - "-SA1019"
+  exclusions:
+    generated: lax
+    paths:
+      - "vendor"
+      - "bench_active"
+      - "cmd/seed"

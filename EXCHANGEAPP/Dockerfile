@@ -15,19 +15,22 @@ WORKDIR /src
 # 否则自动执行 `go mod download` 在线拉取依赖）：
 # -trimpath 去掉本机路径；-ldflags="-s -w" 剥离符号表和 DWARF 调试信息减小体积
 COPY . .
-RUN if [ -d vendor ]; then \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    if [ -d vendor ]; then \
         go build -mod=vendor -trimpath -ldflags="-s -w" -o /out/exchangeapp .; \
     else \
         go mod download && go build -trimpath -ldflags="-s -w" -o /out/exchangeapp .; \
     fi
 
 # ==================== Stage 2: Runtime ====================
-# 选用 alpine:3.20（约 20MB 含二进制）：比 scratch/distroless 多 ~7MB，
-# 但保留最小 shell/wget 方便在 kind 里排障探针与 CoreDNS，同时强制非 root 运行。
-FROM alpine:3.20
+# 选用 alpine:3.22（约 20MB 含二进制）：保留最小 shell/wget 便于排障探针与 CoreDNS，
+# 构建时先执行 apk upgrade 拉齐最新安全补丁，并以非 root 用户运行。
+FROM alpine:3.22
 
 # ca-certificates（HTTPS/TLS 校验）+ tzdata（配合 MySQL DSN loc=Local 和日志本地时区）
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates tzdata \
     && addgroup -g 10001 -S appgroup \
     && adduser -u 10001 -S appuser -G appgroup
 

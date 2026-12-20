@@ -1,0 +1,321 @@
+name: Build, Scan & GitOps Release (Dev)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "EXCHANGEAPP/**"
+      - "operator/**"
+      - "Exchangeapp_frontend/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+    inputs:
+      components:
+        description: "手动触发构建的组件（all / backend / operator / frontend）"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - backend
+          - operator
+          - frontend
+
+# 最小权限基线：顶层清空权限，按 Job 粒度分别授予（仅最后回写 Job 拥有仓库写权限）
+permissions: {}
+
+# 发布流水线禁止并发取消，确保 main 分支 GitOps 镜像版本提交严格串行有序
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ==================== 1. Monorepo 变更感知（按目录决定构建矩阵） ====================
+  detect-changes:
+    name: Detect Changed Components
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
+      has_changes: ${{ steps.build-matrix.outputs.has_changes }}
+      short_sha: ${{ steps.build-matrix.outputs.short_sha }}
+      owner_lc: ${{ steps.build-matrix.outputs.owner_lc }}
+      components: ${{ steps.build-matrix.outputs.components }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          # 拉取完整历史，确保多提交合并 push 时 paths-filter 能准确对比前后差异
+          fetch-depth: 0
+
+      - name: Filter changed paths
+        if: github.event_name == 'push'
+        uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            backend:
+              - 'EXCHANGEAPP/**'
+            operator:
+              - 'operator/**'
+            frontend:
+              - 'Exchangeapp_frontend/**'
+
+      - name: Compute build matrix
+        id: build-matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OWNER_LC=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TARGET="${{ inputs.components }}"
+            BUILD_BACKEND=$([[ "${TARGET}" == "all" || "${TARGET}" == "backend" ]] && echo true || echo false)
+            BUILD_OPERATOR=$([[ "${TARGET}" == "all" || "${TARGET}" == "operator" ]] && echo true || echo false)
+            BUILD_FRONTEND=$([[ "${TARGET}" == "all" || "${TARGET}" == "frontend" ]] && echo true || echo false)
+          else
+            BUILD_BACKEND="${{ steps.filter.outputs.backend || 'false' }}"
+            BUILD_OPERATOR="${{ steps.filter.outputs.operator || 'false' }}"
+            BUILD_FRONTEND="${{ steps.filter.outputs.frontend || 'false' }}"
+          fi
+
+          MATRIX="[]"
+          NAMES=()
+
+          if [[ "${BUILD_BACKEND}" == "true" ]]; then
+            MATRIX=$(echo "${MATRIX}" | jq -c '. + [{
+              name: "backend",
+              context: "EXCHANGEAPP",
+              image_repo: "feed_forum-backend",
+              kustomize_name: "exchangeapp",
+              build_args: "GOPROXY=https://proxy.golang.org,direct"
+            }]')
+            NAMES+=("backend")
+          fi
+
+          if [[ "${BUILD_OPERATOR}" == "true" ]]; then
+            MATRIX=$(echo "${MATRIX}" | jq -c '. + [{
+              name: "operator",
+              context: "operator",
+              image_repo: "feed_forum-operator",
+              kustomize_name: "feedworker-operator",
+              build_args: "GOPROXY=https://proxy.golang.org,direct"
+            }]')
+            NAMES+=("operator")
+          fi
+
+          if [[ "${BUILD_FRONTEND}" == "true" ]]; then
+            MATRIX=$(echo "${MATRIX}" | jq -c '. + [{
+              name: "frontend",
+              context: "Exchangeapp_frontend",
+              image_repo: "feed_forum-frontend",
+              kustomize_name: "feed-frontend",
+              build_args: "NPM_REGISTRY=https://registry.npmjs.org"
+            }]')
+            NAMES+=("frontend")
+          fi
+
+          COUNT=$(echo "${MATRIX}" | jq 'length')
+          HAS_CHANGES=$([[ "${COUNT}" -gt 0 ]] && echo true || echo false)
+          COMPONENTS=$(IFS=,; echo "${NAMES[*]:-}")
+
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "has_changes=${HAS_CHANGES}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "owner_lc=${OWNER_LC}" >> "$GITHUB_OUTPUT"
+          echo "components=${COMPONENTS}" >> "$GITHUB_OUTPUT"
+
+          echo "Detected components to build: ${COMPONENTS:-none} (tag=sha-${SHORT_SHA})"
+
+  # ==================== 2. 镜像构建 + Trivy 推前安全门禁 + 推送 GHCR ====================
+  build-scan-push:
+    name: Build, Scan & Push (${{ matrix.name }})
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.has_changes == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Generate OCI image metadata & immutable tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ needs.detect-changes.outputs.owner_lc }}/${{ matrix.image_repo }}
+          # 生产/GitOps 使用不可变 sha-<short_sha> 标签，同时附带 main 标签便于排查追踪
+          tags: |
+            type=raw,value=sha-${{ needs.detect-changes.outputs.short_sha }}
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build image locally (pre-push security scan)
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.context }}/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: local-scan/${{ matrix.name }}:scan
+          build-args: ${{ matrix.build_args }}
+          # 按组件隔离 Buildx GHA 缓存 scope，避免后端/Operator/前端互相覆盖缓存
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      - name: Trivy vulnerability report (HIGH & CRITICAL, fixable)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-scan/${{ matrix.name }}:scan
+          format: table
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "HIGH,CRITICAL"
+
+      - name: Export Trivy SARIF report
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-scan/${{ matrix.name }}:scan
+          format: sarif
+          output: trivy-${{ matrix.name }}.sarif
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "HIGH,CRITICAL"
+
+      - name: Upload Trivy SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        # 私有免费仓库未开启 GHAS 时允许降级跳过上传，不影响下方阻断门禁
+        continue-on-error: true
+        with:
+          sarif_file: trivy-${{ matrix.name }}.sarif
+          category: trivy-${{ matrix.name }}
+
+      - name: Trivy security gate (block fixable CRITICAL CVEs before push)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-scan/${{ matrix.name }}:scan
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified image to GHCR
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.context }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ matrix.build_args }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+
+      - name: Write pushed image summary
+        shell: bash
+        run: |
+          {
+            echo "### Pushed Image: \`${{ matrix.name }}\`"
+            echo "- Image: \`ghcr.io/${{ needs.detect-changes.outputs.owner_lc }}/${{ matrix.image_repo }}:sha-${{ needs.detect-changes.outputs.short_sha }}\`"
+            echo "- Digest: \`${{ steps.push.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ==================== 3. GitOps 自动回写 Dev Overlay（触发 Argo CD 自动同步） ====================
+  gitops-update-dev:
+    name: GitOps Bump Dev Overlay
+    needs: [detect-changes, build-scan-push]
+    if: ${{ needs.detect-changes.outputs.has_changes == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update Kustomize dev image tags & validate rendering
+        shell: bash
+        env:
+          MATRIX_JSON: ${{ needs.detect-changes.outputs.matrix }}
+          IMAGE_TAG: sha-${{ needs.detect-changes.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          TARGET_FILE="deploy/kustomize/overlays/dev/kustomization.yaml"
+
+          for KNAME in $(echo "${MATRIX_JSON}" | jq -r '.[].kustomize_name'); do
+            echo "Updating ${KNAME} -> ${IMAGE_TAG} in ${TARGET_FILE}"
+            KNAME="${KNAME}" TAG="${IMAGE_TAG}" \
+              yq -i '(.images[] | select(.name == strenv(KNAME))).newTag = strenv(TAG)' "${TARGET_FILE}"
+          done
+
+          # 回写前先渲染验证 Kustomize，确保不会提交损坏的 GitOps 清单
+          kubectl kustomize deploy/kustomize/overlays/dev > /dev/null
+          git diff "${TARGET_FILE}"
+
+      - name: Commit & push GitOps manifest update (anti-loop + rebase retry)
+        shell: bash
+        env:
+          IMAGE_TAG: sha-${{ needs.detect-changes.outputs.short_sha }}
+          COMPONENTS: ${{ needs.detect-changes.outputs.components }}
+        run: |
+          set -euo pipefail
+          TARGET_FILE="deploy/kustomize/overlays/dev/kustomization.yaml"
+
+          if git diff --quiet "${TARGET_FILE}"; then
+            echo "No changes to commit in ${TARGET_FILE}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${TARGET_FILE}"
+          # 防死循环三重保障：GITHUB_TOKEN 推送不触发新工作流 + release.yml paths 忽略 deploy/ + [skip ci] 显式标记
+          git commit -m "chore(gitops): bump dev (${COMPONENTS}) to ${IMAGE_TAG} [skip ci]"
+
+          # 并发安全：若构建期间 main 有新提交，自动 rebase 重试最多 3 次
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "Successfully pushed GitOps update on attempt ${attempt}."
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "::error::Failed to push GitOps update after 3 attempts."
+              exit 1
+            fi
+            echo "Push conflict detected, rebasing onto origin/main (attempt ${attempt})..."
+            git pull --rebase origin main
+          done
+
+          {
+            echo "## GitOps Dev Release Completed"
+            echo "- Components updated: \`${COMPONENTS}\`"
+            echo "- Immutable tag: \`${IMAGE_TAG}\`"
+            echo "- Manifest: \`${TARGET_FILE}\`"
+            echo ""
+            echo "Argo CD will automatically detect this Git commit and reconcile the Kind cluster."
+          } >> "$GITHUB_STEP_SUMMARY"
