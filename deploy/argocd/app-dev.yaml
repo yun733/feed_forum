@@ -1,0 +1,31 @@
+# 业务应用层 GitOps Application（Dev / Kind 环境）
+# 监听 deploy/kustomize/overlays/dev，自动触发 Sync Waves（CRD -> Config/Operator -> Migrate Job -> API/Worker -> Frontend）
+# 开启 prune + selfHeal 实现无状态工作负载声明式对齐与配置漂移自愈。
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: feed-forum-dev
+  namespace: argocd
+spec:
+  project: feed-forum
+  source:
+    repoURL: https://github.com/yun733/feed_forum.git
+    targetRevision: main
+    path: deploy/kustomize/overlays/dev
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: feed-forum
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

@@ -1,0 +1,27 @@
+# 为 Argo CD 注入自定义配置：
+# 1. 将 Git 轮询周期从默认 180s 缩短至 30s，本地 Kind 无公网 Webhook 也能半分钟内自动感知新提交
+# 2. 为自研 FeedWorker CRD 编写自定义 Lua Health Check，让 Argo CD 真实感知 status.phase 与分片就绪度
+data:
+  timeout.reconciliation: "30s"
+  resource.customizations.health.feed.exchangeapp.io_FeedWorker: |
+    hs = {}
+    if obj.status ~= nil then
+      if obj.status.observedGeneration ~= nil and obj.metadata.generation ~= nil and obj.status.observedGeneration < obj.metadata.generation then
+        hs.status = "Progressing"
+        hs.message = "Waiting for FeedWorker controller to observe generation " .. tostring(obj.metadata.generation)
+        return hs
+      end
+      if obj.status.phase == "Running" and obj.status.readyShards == obj.status.desiredShards then
+        hs.status = "Healthy"
+        hs.message = "All " .. tostring(obj.status.readyShards) .. " FeedWorker shards are running"
+        return hs
+      end
+      if obj.status.phase == "Degraded" then
+        hs.status = "Degraded"
+        hs.message = "FeedWorker degraded (" .. tostring(obj.status.readyShards or 0) .. "/" .. tostring(obj.status.desiredShards or 0) .. " ready)"
+        return hs
+      end
+    end
+    hs.status = "Progressing"
+    hs.message = "Waiting for FeedWorker shards to reconcile"
+    return hs

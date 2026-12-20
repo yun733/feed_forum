@@ -1,0 +1,13 @@
+# 将 argocd-server 暴露为 NodePort 30443，配合 deploy/kind/kind-config.yaml 直接通过 https://localhost:30443 访问
+spec:
+  type: NodePort
+  ports:
+    - name: http
+      port: 80
+      protocol: TCP
+      targetPort: 8080
+    - name: https
+      port: 443
+      protocol: TCP
+      targetPort: 8080
+      nodePort: 30443

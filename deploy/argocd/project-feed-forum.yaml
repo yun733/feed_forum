@@ -1,0 +1,30 @@
+# 专用 AppProject 做多租户与爆炸半径隔离（替代宽松的 default Project）：
+# 仅允许从指定 Git 仓库拉取，且仅限部署到 infra / feed-forum / monitoring 三个命名空间。
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: feed-forum
+  namespace: argocd
+spec:
+  description: Feed Forum Cloud-Native Platform (Infra + App + Operator + Observability)
+  sourceRepos:
+    - "https://github.com/yun733/feed_forum.git"
+  destinations:
+    - namespace: infra
+      server: https://kubernetes.default.svc
+    - namespace: feed-forum
+      server: https://kubernetes.default.svc
+    - namespace: monitoring
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+    - group: apiextensions.k8s.io
+      kind: CustomResourceDefinition
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"

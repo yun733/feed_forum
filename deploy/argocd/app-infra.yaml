@@ -1,0 +1,29 @@
+# 基础设施层 GitOps Application（MySQL / Redis / RabbitMQ）
+# SRE 关键保护：刻意关闭 automated.prune（prune: false），防止 Git 误删有状态组件清单时自动销毁数据库与 PVC。
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: feed-forum-infra
+  namespace: argocd
+spec:
+  project: feed-forum
+  source:
+    repoURL: https://github.com/yun733/feed_forum.git
+    targetRevision: main
+    path: deploy/kustomize/infra
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: infra
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
