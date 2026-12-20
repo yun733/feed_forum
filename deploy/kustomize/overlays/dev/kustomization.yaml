@@ -1,21 +1,18 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-
 # 本地 Kind 开发/联调环境：Argo CD 自动监听该目录实现持续交付
 resources:
   - ../../base
-
 # 镜像版本由 GitHub Actions CI 在构建推送 GHCR 后自动回写为不可变 sha-<short_sha> 标签
 images:
   - name: exchangeapp
     newName: ghcr.io/yun733/feed_forum-backend
-    newTag: main
+    newTag: sha-7b4d386
   - name: feedworker-operator
     newName: ghcr.io/yun733/feed_forum-operator
     newTag: main
   - name: feed-frontend
     newName: ghcr.io/yun733/feed_forum-frontend
     newTag: main
-
 patches:
   - path: patch-dev.yaml
