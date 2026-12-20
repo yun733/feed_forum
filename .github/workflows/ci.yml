@@ -177,6 +177,9 @@ jobs:
             -strict
             -summary
             -kubernetes-version 1.32.0
+            # 上游 kubernetes-json-schema 默认不含自递归的 CustomResourceDefinition 元 Schema，
+            # 仅精确跳过 CRD 定义本身（不使用 -ignore-missing-schemas，仍对自研 FeedWorker CR 强校验）
+            -skip CustomResourceDefinition
             -schema-location '/tmp/crd-schemas/{{ .ResourceKind }}_{{ .ResourceAPIVersion }}.json'
             -schema-location default
           )
@@ -207,8 +210,8 @@ jobs:
           fi
 
           # 规则 2：校验自定义 CRD (FeedWorker) 的 spec.image 已被 Kustomize 同步重写至 GHCR
-          DEV_FW_IMG=$(echo "${DEV_YAML}" | yq 'select(.kind == "FeedWorker") | .spec.image' | awk 'NF{print; exit}')
-          PROD_FW_IMG=$(echo "${PROD_YAML}" | yq 'select(.kind == "FeedWorker") | .spec.image' | awk 'NF{print; exit}')
+          DEV_FW_IMG=$(echo "${DEV_YAML}" | yq 'select(.kind == "FeedWorker") | .spec.image' | awk 'NF && $0 != "---" {print; exit}')
+          PROD_FW_IMG=$(echo "${PROD_YAML}" | yq 'select(.kind == "FeedWorker") | .spec.image' | awk 'NF && $0 != "---" {print; exit}')
           echo "FeedWorker image -> dev=${DEV_FW_IMG}, prod=${PROD_FW_IMG}"
           [[ "${DEV_FW_IMG}" == ghcr.io/yun733/feed_forum-backend:* ]] || {
             echo "::error::FeedWorker spec.image was not rewritten in dev overlay: ${DEV_FW_IMG}"
