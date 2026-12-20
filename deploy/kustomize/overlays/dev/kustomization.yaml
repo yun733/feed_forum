@@ -13,6 +13,6 @@ images:
     newTag: main
   - name: feed-frontend
     newName: ghcr.io/yun733/feed_forum-frontend
-    newTag: main
+    newTag: sha-c814f52
 patches:
   - path: patch-dev.yaml
