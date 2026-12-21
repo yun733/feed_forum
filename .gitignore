@@ -1,5 +1,7 @@
-# 个人面试准备文档，不入库
-/面试准备_FEED_FORUM.md
+# 个人简历、面试准备及项目介绍/设计/压测文档，仅保留本地不入库
+*.pdf
+/*.md
+!/README.md
 
 # 编译产物与本地离线依赖缓存
 EXCHANGEAPP/server.exe
